@@ -18,6 +18,22 @@ Flink, which maintains live hourly submission counts per form.
 
 See [`docs/implementation-plan.md`](docs/implementation-plan.md) for the roadmap.
 
+### Features
+
+- Idempotent submission ingestion: concurrent retries collapse to one row via
+  a database unique constraint.
+- Validation with consistent JSON errors: required fields, email format,
+  JSON-object payloads, and a 1 MiB body limit.
+- Paginated retrieval, newest first, with a total count.
+- Automated tests: validation unit tests, HTTP integration tests, concurrency
+  idempotency, and publish-once behaviour.
+- A load tester that measures throughput and verifies the stored row count
+  directly in PostgreSQL.
+- Kafka publication only for newly created submissions.
+- Flink SQL aggregation of submission counts per form per hour, updating live.
+- A checkpointed Flink job with an idempotent upsert sink.
+- A one-command local stack via Docker Compose.
+
 ## Architecture
 
 ```
@@ -462,6 +478,24 @@ would need application mode or a managed Flink deployment; that is out of scope.
 - **Explicit topic creation.** A one-shot `kafka-init` container creates the
   topic with a fixed partition count instead of relying on broker
   auto-creation, which did not trigger in this image.
+
+## Limitations and non-goals
+
+- **No authentication or authorization.** The API is an internal service; put
+  it behind an authenticated gateway before exposing it publicly.
+- **No TLS.** Terminate TLS at a proxy or load balancer in a real deployment.
+- **Offset pagination.** Pages can shift if rows are inserted between requests;
+  keyset pagination would make them stable.
+- **Best-effort event publication.** A failed Kafka publish is logged but not
+  retried; a transactional outbox is the production-grade fix.
+- **Session-mode Flink.** After a full cluster restart the SQL job must be
+  resubmitted; application mode or a managed Flink deployment would keep it.
+- **Local-scale infrastructure.** One PostgreSQL instance, one Kafka broker,
+  and one Flink TaskManager — built for reproducibility, not high availability.
+- **Late events.** The 5-second watermark drops events that arrive later than
+  that; no allowed lateness is configured.
+- **Stored personal data.** Submissions include an email address; there is no
+  retention policy or deletion endpoint.
 
 ## Roadmap
 
