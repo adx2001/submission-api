@@ -65,48 +65,579 @@ flink/sql/                Flink SQL job definition
 scripts/                  Helper scripts (submit the Flink job)
 ```
 
-## Requirements
+## Installation and setup
 
-- Go 1.26 or newer
-- Docker Desktop (or Docker Engine) with Compose
+This section walks through a fresh clone to a running API, a streaming pipeline,
+and verified hourly counts. Commands are written for Bash (Git Bash on Windows,
+or a Unix shell); PowerShell equivalents are given where they differ. In
+Windows PowerShell, `curl` is an alias for `Invoke-WebRequest` — use `curl.exe`
+or `Invoke-RestMethod` instead.
 
-## Getting started
+### 1. Prerequisites
+
+| Requirement | Notes | Check |
+|-------------|-------|-------|
+| Go | 1.26 or newer (`go.mod` declares 1.26.0) | `go version` |
+| Docker | Docker Desktop (Windows/macOS) or Docker Engine, with Compose v2 or newer | `docker --version`, `docker compose version` |
+| Git | Required to clone the repository | `git --version` |
+| Bash | Git Bash (installed with Git for Windows) or any Unix Bash — needed only for the Flink job script | `bash --version` |
+
+- On Windows, Docker Desktop must be running with the WSL2 backend.
+- No local PostgreSQL, Kafka, or Flink installation is required; everything runs
+  in containers.
+- These host ports must be free: **5433** (PostgreSQL), **9092** (Kafka),
+  **8080** (API), **8081** (Flink UI), **8083** (SQL Gateway).
+- The first run needs internet access to pull images and download the pinned
+  Flink connector JARs.
+- If `go version` is not recognised on Windows, add `C:\Program Files\Go\bin`
+  to `PATH` and reopen the terminal.
+- On Windows, PowerShell can launch Bash scripts because Git installs
+  `bash.exe`; verify with `Get-Command bash`.
+
+### 2. Clone the repository
 
 ```bash
-# 1. Create your local environment file
-cp .env.example .env
-
-# 2. Start the stack: PostgreSQL, Kafka, Flink, and the SQL Gateway
-#    (the first run builds the Flink image, which takes a few minutes)
-docker compose up -d --build --wait
-
-# 3. Load environment variables (Git Bash)
-set -a; source .env; set +a
-
-# 4a. Run the API
-go run ./cmd/api
-
-# 4b. Or build a binary
-go build -o bin/api ./cmd/api && ./bin/api
+git clone https://github.com/adx2001/submission-api.git
+cd submission-api
 ```
 
-Only PostgreSQL is needed for the API and its tests. If Kafka is not running,
-set `KAFKA_BROKERS=` (empty) in `.env` to disable event publishing.
+All commands below assume the repository root as the working directory.
 
-On PowerShell, load variables with:
+### 3. Environment configuration
+
+Create the local environment file from the template:
+
+Bash:
+
+```bash
+cp .env.example .env
+```
+
+PowerShell:
+
+```powershell
+Copy-Item .env.example .env
+```
+
+`.env` is git-ignored and must never be committed. `.env.example` contains only
+local-development defaults.
+
+| Variable | Default | Used by | Purpose |
+|----------|---------|---------|---------|
+| `POSTGRES_USER` | `postgres` | Compose, Flink script | Database user created in the container |
+| `POSTGRES_PASSWORD` | `postgres` | Compose, Flink script | Database password (local development only) |
+| `POSTGRES_DB` | `submission_api` | Compose, Flink script | Application database name |
+| `POSTGRES_PORT` | `5433` | Compose | Host port mapped to PostgreSQL's 5432 |
+| `DATABASE_URL` | `postgres://postgres:postgres@localhost:5433/submission_api?sslmode=disable` | API, load tester | Application database connection |
+| `HTTP_ADDR` | `:8080` | API | Listen address |
+| `DB_MAX_CONNS` | `10` | API | Maximum pool connections |
+| `KAFKA_BROKERS` | `localhost:9092` | API | Brokers for event publishing; empty disables publishing |
+| `KAFKA_TOPIC` | `submissions` | API | Topic for submission-created events |
+| `TEST_DATABASE_URL` | `.../submission_api_test?sslmode=disable` | Integration tests | Separate database, created by the Postgres init script |
+
+Important:
+
+- Docker Compose reads `.env` automatically for `${...}` substitution.
+- The Go API does **not** read `.env`; export the variables into the shell that
+  starts it.
+- `POSTGRES_PORT` changes only the host port mapping. `DATABASE_URL` and
+  `TEST_DATABASE_URL` must point at the same port (5433 by default).
+- Integration tests truncate `TEST_DATABASE_URL`. Keep it on the dedicated
+  `submission_api_test` database.
+
+Load the variables into the current shell.
+
+Bash / Git Bash:
+
+```bash
+set -a
+source .env
+set +a
+```
+
+PowerShell:
 
 ```powershell
 Get-Content .env | ForEach-Object {
-  if ($_ -match '^\s*([^#][^=]*)=(.*)$') { Set-Item "Env:$($matches[1].Trim())" $matches[2].Trim() }
+  if ($_ -match '^\s*([^#][^=]*)=(.*)$') {
+    Set-Item "Env:$($matches[1].Trim())" $matches[2].Trim()
+  }
 }
 ```
 
-The schema is applied automatically at startup. The API listens on
-`HTTP_ADDR` (default `:8080`) and logs structured JSON.
+`scripts/submit-flink-job.sh` loads `.env` itself; the API, tests, and load
+tester need the variables exported as above.
 
-> **Port note:** the container publishes PostgreSQL on host port **5433**
+### 4. Start the Docker infrastructure
+
+```bash
+docker compose up -d --build --wait
+```
+
+This starts PostgreSQL, Kafka, a one-shot Kafka topic initialiser, the Flink
+JobManager and TaskManager, and the SQL Gateway.
+
+The first run builds the Flink image `submission-api-flink:1.19.1`, which pulls
+the Flink base image and downloads the Kafka/JDBC connectors; this can take
+several minutes. Later runs use the cache.
+
+Expected state (`docker compose ps -a`):
+
+- `db` and `kafka` — `Up ... (healthy)`;
+- `kafka-init` — `Exited (0)`; it creates the `submissions` topic once and stops;
+- `jobmanager`, `taskmanager`, `sql-gateway` — `Up`.
+
+| Service | Host address | Purpose |
+|---------|--------------|---------|
+| PostgreSQL | `localhost:5433` | Application data and hourly counts |
+| Kafka | `localhost:9092` | Submission event stream |
+| API | `http://localhost:8080` | HTTP API (started separately in section 5) |
+| Flink UI | `http://localhost:8081` | Cluster and job dashboard |
+| SQL Gateway | `http://localhost:8083` | Accepts SQL submitted by the job script |
+
+> **Port note:** PostgreSQL is published on host port **5433**
 > (`POSTGRES_PORT`) because a locally installed PostgreSQL commonly occupies
 > 5432. Both URLs in `.env` use 5433.
+
+### 5. Start the Go API
+
+From the repository root, with the environment loaded (section 3):
+
+```bash
+go run ./cmd/api
+```
+
+Or build a binary first.
+
+Windows — build the executable:
+
+```bash
+go build -o bin/api.exe ./cmd/api
+```
+
+Then run it from PowerShell:
+
+```powershell
+.\bin\api.exe
+```
+
+or from Git Bash:
+
+```bash
+./bin/api.exe
+```
+
+macOS / Linux:
+
+```bash
+go build -o bin/api ./cmd/api
+./bin/api
+```
+
+The API applies its embedded migrations at startup, creating `submissions` and
+`submission_hourly_counts`. **Start the API at least once before submitting the
+Flink job**: the job writes to `submission_hourly_counts`, which is created by
+these migrations.
+
+Expected startup log lines (JSON):
+
+```json
+{"level":"INFO","msg":"kafka publishing enabled","brokers":["localhost:9092"],"topic":"submissions"}
+{"level":"INFO","msg":"http server listening","addr":":8080"}
+```
+
+Leave the API running and use a second terminal for the remaining steps.
+
+### 6. Submit the Flink streaming job
+
+In a second terminal (the script loads `.env` itself):
+
+```bash
+bash scripts/submit-flink-job.sh
+```
+
+The same command works from PowerShell when Git's `bash.exe` is on `PATH`:
+
+```powershell
+bash scripts/submit-flink-job.sh
+```
+
+The script reads `.env`, substitutes the database credentials into
+[`flink/sql/hourly_counts.sql`](flink/sql/hourly_counts.sql) so no secrets are
+stored in the SQL, and submits the job through the SQL Gateway on port 8083.
+
+Expected output ends with the job ID:
+
+```text
+Job ID: 6144342eadd9b59ed43ac61e4386972e
+```
+
+Keep this ID for the checkpoint check in section 11. The job runs in the Flink
+cluster; closing the terminal does not stop it.
+
+Do not run the script twice against the same cluster — it submits a second job
+with the same Kafka consumer group. See [Troubleshooting](#12-troubleshooting).
+
+### 7. Verify each service and the API health endpoint
+
+| Check | Command | Expected |
+|-------|---------|----------|
+| API health | `curl -s http://localhost:8080/healthz` | `{"status":"ok"}` |
+| PostgreSQL | `docker compose ps db` | `Up ... (healthy)` |
+| Database accepts connections | `docker compose exec -T db pg_isready -U postgres -d submission_api` | `/run/postgresql:5432 - accepting connections` |
+| Kafka | `docker compose ps kafka` | `Up ... (healthy)` |
+| Topic exists | `docker compose exec -T kafka sh -c '/opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:29092 --list'` | includes `submissions` |
+| Topic initialiser | `docker compose ps -a kafka-init` | `Exited (0)` |
+| Flink cluster | `curl -s http://localhost:8081/overview` | JSON with `"taskmanagers":1` and `"slots-total":4` |
+| SQL Gateway | `curl -s http://localhost:8083/v1/info` | `{"productName":"Apache Flink","version":"1.19.1"}` |
+| Flink job | `curl -s http://localhost:8081/jobs/overview` | `hourly-submission-counts` in state `RUNNING` |
+| Flink UI | open `http://localhost:8081` | Dashboard |
+
+In PowerShell, use `curl.exe` for the curl commands, or
+`Invoke-RestMethod http://localhost:8080/healthz`.
+
+Commands in this table that spell out `postgres` / `submission_api` assume the
+default `.env` values; substitute your own if you changed them.
+
+> **Git Bash path note:** a container path passed directly to
+> `docker compose exec` can be rewritten into a Windows path. The commands above
+> wrap container paths in `sh -c '...'`, which avoids the problem. Prefixing a
+> command with `MSYS_NO_PATHCONV=1` has the same effect.
+
+### 8. API usage examples
+
+Create a submission (Bash):
+
+```bash
+curl -s -X POST http://localhost:8080/submissions \
+  -H "Content-Type: application/json" \
+  -d '{"form_id":"contact","idempotency_key":"demo-1","email":"ada@example.com","data":{"name":"Ada"}}'
+```
+
+Response (`HTTP 201`):
+
+```json
+{
+  "id": 1,
+  "form_id": "contact",
+  "idempotency_key": "demo-1",
+  "email": "ada@example.com",
+  "data": {"name": "Ada"},
+  "created_at": "2026-11-26T13:34:03.520312+05:30",
+  "created": true
+}
+```
+
+Send the same request again: the key already exists, so the API returns
+`HTTP 200`, `"created": false`, and the originally stored row (same `id`). No
+duplicate row is written and no Kafka event is published.
+
+List submissions for a form (default page size 10):
+
+```bash
+curl -s "http://localhost:8080/forms/contact/submissions?page=1&page_size=10"
+```
+
+```json
+{"submissions":[...],"page":1,"page_size":10,"total":1}
+```
+
+PowerShell equivalents:
+
+```powershell
+$body = @{
+  form_id = "contact"
+  idempotency_key = "demo-1"
+  email = "ada@example.com"
+  data = @{ name = "Ada" }
+} | ConvertTo-Json
+
+# Create (201); run the same command again for the duplicate case (200)
+Invoke-RestMethod -Method Post -Uri http://localhost:8080/submissions `
+  -ContentType "application/json" -Body $body
+
+# Paginated retrieval
+Invoke-RestMethod "http://localhost:8080/forms/contact/submissions?page=1&page_size=10"
+```
+
+Notes:
+
+- `idempotency_key` is globally unique: reuse it for retries, use a new key for
+  a new submission.
+- `data` must be a JSON object; arrays and scalars are rejected with `400`.
+- Missing fields or an invalid email return `400` with
+  `{"error":"...","field":"..."}`.
+
+### 9. Running tests
+
+Ensure PostgreSQL is running and load the environment first.
+
+Bash:
+
+```bash
+set -a
+source .env
+set +a
+go test ./...
+```
+
+PowerShell (after loading the variables as in section 3):
+
+```powershell
+go test ./...
+```
+
+Expected:
+
+```text
+ok  	submission-api/internal/httpapi
+ok  	submission-api/internal/submission
+```
+
+- Integration tests run only when `TEST_DATABASE_URL` is set; otherwise they are
+  skipped.
+- The integration tests truncate the test database between tests. Never point
+  `TEST_DATABASE_URL` at development data.
+- Validation-only unit tests run without a database:
+  `go test ./internal/submission`.
+
+### 10. Running the load test
+
+Prerequisites: the API is running and `DATABASE_URL` is exported (the tool
+connects to PostgreSQL to verify the stored row count). Kafka is optional; when
+`KAFKA_BROKERS` is set, the API also publishes one event per new submission,
+which lowers throughput.
+
+```bash
+go run ./cmd/loadtest
+```
+
+Defaults: 80,000 unique submissions followed by 20,000 duplicate requests
+(100,000 total), with 50 concurrent workers. A quick smoke run:
+
+```bash
+go run ./cmd/loadtest -unique 200 -duplicates 50 -concurrency 20
+```
+
+| Flag | Default | Meaning |
+|------|---------|---------|
+| `-url` | `http://localhost:8080` | API base URL |
+| `-form` | `loadtest-<run id>` | `form_id` used for the run |
+| `-unique` | `80000` | Unique submissions to create |
+| `-duplicates` | `20000` | Requests that reuse existing keys |
+| `-concurrency` | `50` | Concurrent workers (`LOADTEST_CONCURRENCY` also sets the default) |
+| `-timeout` | `30s` | Per-request timeout |
+| `-database-url` | `DATABASE_URL` | Database used for verification |
+
+Expected output format (values below are from a measured run; throughput varies
+by machine and whether Kafka publishing is enabled):
+
+```text
+Load test configuration
+  target:          http://localhost:8080
+  form_id:         loadtest-dn4zl3ypu72s
+  concurrency:     50
+  unique requests: 80000
+  duplicate reqs:  20000
+  total requests:  100000
+
+Phase 1 - unique submissions
+  attempted:        80000
+  created (201):    80000
+  duplicates (200): 0
+  failures:         0
+  duration:         52.104s
+  throughput:       1535.4 req/s
+
+Phase 2 - duplicate submissions
+  attempted:        20000
+  created (201):    0
+  duplicates (200): 20000
+  failures:         0
+  duration:         7.063s
+  throughput:       2831.8 req/s
+
+Overall
+  attempted:        100000
+  created (201):    80000
+  duplicates (200): 20000
+  failures:         0
+  duration:         59.167s
+  throughput:       1690.1 req/s
+
+Verification
+  [PASS] all requests completed (100000/100000)
+  [PASS] no request failures (0 failures)
+  [PASS] unique submissions created (80000/80000)
+  [PASS] duplicates recognised (20000/20000)
+  [PASS] database holds one row per unique submission (80000 stored, 80000 expected)
+
+Result: PASS - stored rows for form "loadtest-dn4zl3ypu72s": 80000
+```
+
+The process exits non-zero if any verification check fails. By default each run
+uses a unique `form_id`, so repeated runs accumulate rows; verification is
+scoped to that run's form. The measured baseline is in the
+[Load testing](#load-testing) reference section.
+
+Load-test data can be removed afterwards. This is **destructive**; preview the
+row count first:
+
+```bash
+# With the environment loaded
+docker compose exec -T db psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" \
+  -c "SELECT count(*) FROM submissions WHERE form_id LIKE 'loadtest-%';"
+
+docker compose exec -T db psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" \
+  -c "DELETE FROM submissions WHERE form_id LIKE 'loadtest-%';"
+```
+
+This deletes raw rows only; aggregated rows in `submission_hourly_counts` remain.
+
+### 11. Viewing the Flink UI and hourly aggregation results
+
+- **Flink UI:** open `http://localhost:8081`. The job appears as
+  `hourly-submission-counts`; its Checkpoints tab shows the checkpoint history
+  (the job checkpoints every 10 seconds).
+- **Job status:** `curl -s http://localhost:8081/jobs/overview`.
+- **Checkpoints:** `curl -s http://localhost:8081/jobs/<job-id>/checkpoints`
+  (use the ID printed by the submit script).
+
+Aggregated counts are stored in `submission_hourly_counts`, one row per form per
+hour. With the environment loaded (Bash):
+
+```bash
+docker compose exec -T db psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c \
+  "SELECT window_start, window_end, form_id, submission_count
+   FROM submission_hourly_counts
+   ORDER BY window_start, form_id;"
+```
+
+PowerShell (after loading the variables as in section 3):
+
+```powershell
+docker compose exec -T db psql -U $env:POSTGRES_USER -d $env:POSTGRES_DB -c "SELECT window_start, window_end, form_id, submission_count FROM submission_hourly_counts ORDER BY window_start, form_id;"
+```
+
+Example after sending submissions:
+
+```text
+    window_start     |     window_end      |    form_id    | submission_count
+---------------------+---------------------+---------------+------------------
+ 2026-11-26 08:00:00 | 2026-11-26 09:00:00 | demo-other    |                2
+ 2026-11-26 08:00:00 | 2026-11-26 09:00:00 | demo-pipeline |               10
+```
+
+Details:
+
+- Window boundaries are UTC and stored as `TIMESTAMP` without time zone.
+- Early firing updates an open hour every 5 seconds, and the JDBC sink flushes
+  every 2 seconds — allow about 10 seconds after a request.
+- Only newly created submissions are counted; duplicate requests return `200`
+  and do not increment the count.
+- The final value for an hour is written when the window closes.
+
+### 12. Troubleshooting
+
+#### Docker is not running
+
+Symptom: `failed to connect to the docker API at npipe:////./pipe/dockerDesktopLinuxEngine`.
+Start Docker Desktop and wait until the engine is ready; confirm with
+`docker info`.
+
+#### Port already in use
+
+Check the listener: on Windows `netstat -ano | findstr :8080`; on macOS/Linux
+`lsof -i :8080`.
+
+- **5433 (PostgreSQL):** change `POSTGRES_PORT` in `.env` and update both
+  connection URLs to the same port.
+- **8080 (API):** change `HTTP_ADDR` in `.env`, for example `HTTP_ADDR=:8090`.
+- **8081 (Flink UI), 8083 (SQL Gateway), 9092 (Kafka):** these mappings are
+  fixed in `docker-compose.yml`. Stop the conflicting process or edit the port
+  mapping; for Kafka also update `KAFKA_ADVERTISED_LISTENERS` and
+  `KAFKA_BROKERS` so the broker advertises the same address.
+
+#### API cannot connect to the database
+
+- `connection refused` / `failed to connect`: wait for `docker compose ps db`
+  to show `(healthy)`.
+- `password authentication failed`: the credentials in `POSTGRES_*` and inside
+  `DATABASE_URL` do not match.
+- Check the port: the container is published on **5433**. A locally installed
+  PostgreSQL usually listens on 5432 and will reject these credentials.
+- Make sure the variables are exported in the terminal that runs the API
+  (`echo $DATABASE_URL` in Bash, `$env:DATABASE_URL` in PowerShell). The API
+  does not read `.env`.
+- `relation "submissions" does not exist`: the API has not run yet; start it so
+  the migrations execute.
+
+#### Kafka is not ready
+
+- Wait for `docker compose ps kafka` to show `(healthy)`.
+- Confirm the topic initialiser: `docker compose ps -a kafka-init` should show
+  `Exited (0)`.
+- Re-run the topic list command from section 7.
+- An API log line `publish submission event ... UNKNOWN_TOPIC_OR_PARTITION`
+  means the topic did not exist when the event was produced. The submission is
+  still stored, but that event is not retried.
+- The API runs on the host and must use `localhost:9092`; containers use the
+  internal address `kafka:29092`. Do not put the internal address in
+  `KAFKA_BROKERS` on the host.
+
+#### Flink job submission fails
+
+- Wait until both endpoints respond, then retry:
+  `curl -s http://localhost:8081/overview` and
+  `curl -s http://localhost:8083/v1/info`.
+- Inspect logs: `docker compose logs sql-gateway --tail 100` and
+  `docker compose logs jobmanager --tail 100`.
+- `Missing .env`: create `.env` (section 3) and run the script from the
+  repository root.
+- Sink errors about a missing `submission_hourly_counts` table: start the API
+  once so migrations create it, then resubmit.
+- After changing the Flink image, rebuild and restart:
+  `docker compose build jobmanager taskmanager sql-gateway`, then
+  `docker compose up -d jobmanager taskmanager sql-gateway`.
+- If the job is `FAILED`, open the Flink UI, select the job, and read the
+  exception; `docker compose logs taskmanager --tail 100` shows task-side errors.
+- The script was run twice: two jobs are consuming the same Kafka group. Cancel
+  the extra job in the UI, or run
+  `curl -X PATCH "http://localhost:8081/jobs/<job-id>?mode=cancel"`.
+
+#### `go` or `bash` not found
+
+- Windows: add `C:\Program Files\Go\bin` to `PATH`, then open a new terminal.
+- Bash: install Git for Windows; PowerShell can then run
+  `bash scripts/submit-flink-job.sh`.
+
+### 13. Stopping services
+
+Stop the API with `Ctrl+C` in its terminal.
+
+```bash
+# Stop containers but keep all data (restart with: docker compose start)
+docker compose stop
+
+# Remove containers and the network; named volumes and their data are kept
+docker compose down
+```
+
+> **Destructive command.** The following deletes the named volumes — the
+> PostgreSQL database (submissions and aggregated counts), Kafka topics and
+> events, and Flink checkpoints — and cannot be undone.
+>
+> ```bash
+> docker compose down -v
+> ```
+
+- The Flink job runs in session mode and is not persisted. After stopping or
+  recreating the Flink cluster, submit it again with
+  `bash scripts/submit-flink-job.sh`.
+- To cancel only the job while keeping the cluster running, use the Flink UI or
+  `curl -X PATCH "http://localhost:8081/jobs/<job-id>?mode=cancel"`.
+- Stopping Docker Desktop also stops the containers; named volumes remain until
+  they are removed.
 
 ## API
 
@@ -241,7 +772,7 @@ originals: phase 2 then deterministically produces `200` responses rather than
 racing phase 1.
 
 ```bash
-# Terminal 1: start the API (see Getting started)
+# Terminal 1: start the API (see Installation and setup)
 docker compose up -d --wait db
 set -a; source .env; set +a
 go run ./cmd/api
@@ -327,6 +858,9 @@ Event payload (no email or form data is copied to the stream):
 ```
 
 ### Start the pipeline
+
+For the complete from-scratch walkthrough, see
+[Installation and setup](#installation-and-setup). The short version:
 
 ```bash
 # 1. Stack (PostgreSQL, Kafka + topic, Flink cluster, SQL Gateway)
