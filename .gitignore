@@ -1,0 +1,14 @@
+# Local environment file (contains local credentials)
+.env
+
+# Build output
+/bin/
+*.exe
+*.test
+*.out
+
+# Editor / OS
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db

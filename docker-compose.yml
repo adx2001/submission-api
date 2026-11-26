@@ -1,0 +1,140 @@
+services:
+  db:
+    image: postgres:16-alpine
+    container_name: submission-api-db
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
+      POSTGRES_DB: ${POSTGRES_DB:-submission_api}
+    ports:
+      - "${POSTGRES_PORT:-5433}:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./docker/postgres/init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-postgres} -d ${POSTGRES_DB:-submission_api}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  kafka:
+    image: apache/kafka:3.9.0
+    container_name: submission-api-kafka
+    restart: unless-stopped
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      # INTERNAL is used by containers; EXTERNAL is how host processes (the API)
+      # reach the broker; CONTROLLER is KRaft's internal cluster channel.
+      KAFKA_LISTENERS: INTERNAL://:29092,EXTERNAL://:9092,CONTROLLER://:9093
+      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka:29092,EXTERNAL://localhost:9092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: INTERNAL:PLAINTEXT,EXTERNAL:PLAINTEXT,CONTROLLER:PLAINTEXT
+      KAFKA_INTER_BROKER_LISTENER_NAME: INTERNAL
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_LOG_DIRS: /var/lib/kafka/data
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
+    ports:
+      - "9092:9092"
+    volumes:
+      - kafka-data:/var/lib/kafka/data
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:29092 >/dev/null 2>&1"]
+      interval: 10s
+      timeout: 10s
+      retries: 12
+      start_period: 20s
+
+  # Creates the submissions topic once the broker is healthy. Explicit topic
+  # creation is preferable to auto-creation: the partition count is part of
+  # the pipeline's contract, not an accident of the first producer.
+  kafka-init:
+    image: apache/kafka:3.9.0
+    container_name: submission-api-kafka-init
+    depends_on:
+      kafka:
+        condition: service_healthy
+    command:
+      - /bin/sh
+      - -c
+      - /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:29092 --create --if-not-exists --topic submissions --partitions 3 --replication-factor 1
+    restart: "no"
+
+  jobmanager:
+    build: ./docker/flink
+    image: submission-api-flink:1.19.1
+    container_name: submission-api-jobmanager
+    restart: unless-stopped
+    command: jobmanager
+    environment:
+      - |
+        FLINK_PROPERTIES=
+        jobmanager.rpc.address: jobmanager
+        taskmanager.numberOfTaskSlots: 4
+        state.backend.type: hashmap
+        state.checkpoints.dir: file:///opt/flink/checkpoints
+        execution.checkpointing.interval: 10s
+        execution.checkpointing.mode: EXACTLY_ONCE
+        state.checkpoints.num-retained: 3
+        execution.checkpointing.externalized-checkpoint-retention: RETAIN_ON_CANCELLATION
+    ports:
+      - "8081:8081"
+    volumes:
+      - flink-checkpoints:/opt/flink/checkpoints
+    depends_on:
+      kafka:
+        condition: service_healthy
+
+  taskmanager:
+    build: ./docker/flink
+    image: submission-api-flink:1.19.1
+    container_name: submission-api-taskmanager
+    restart: unless-stopped
+    command: taskmanager
+    environment:
+      - |
+        FLINK_PROPERTIES=
+        jobmanager.rpc.address: jobmanager
+        taskmanager.numberOfTaskSlots: 4
+        state.checkpoints.dir: file:///opt/flink/checkpoints
+    volumes:
+      - flink-checkpoints:/opt/flink/checkpoints
+    depends_on:
+      - jobmanager
+
+  # The SQL Gateway accepts SQL over REST and submits jobs to the cluster.
+  # scripts/submit-flink-job.sh uses the bundled SQL client against it.
+  sql-gateway:
+    build: ./docker/flink
+    image: submission-api-flink:1.19.1
+    container_name: submission-api-sql-gateway
+    restart: unless-stopped
+    command:
+      - /opt/flink/bin/sql-gateway.sh
+      - start-foreground
+    environment:
+      # rest.address/rest.port point the gateway at the cluster. The endpoint
+      # settings make its REST API reachable from the host.
+      - |
+        FLINK_PROPERTIES=
+        rest.address: jobmanager
+        rest.port: 8081
+        sql-gateway.endpoint.rest.address: 0.0.0.0
+        sql-gateway.endpoint.rest.bind-address: 0.0.0.0
+        sql-gateway.endpoint.rest.port: 8083
+    ports:
+      - "8083:8083"
+    volumes:
+      - ./flink/sql:/opt/flink/sql:ro
+    depends_on:
+      - jobmanager
+
+volumes:
+  pgdata:
+  kafka-data:
+  flink-checkpoints:
